@@ -9,14 +9,15 @@
 // this component only reads it through `player()` and the `state()` signal.
 //
 // Keys (when the player has focus): Space/K play-pause · ←/→ 5 s · J/L 10 s
-// · ↑/↓ volume · M mute · F fullscreen · Home/End.
+// · ↑/↓ volume · M mute · C subtitles · F fullscreen · Home/End.
 
-import { createSignal, onMount, onCleanup, Show, For } from "solid-js";
+import { createSignal, createEffect, on, onMount, onCleanup, Show, For } from "solid-js";
 import { Play, Pause, RotateCcw, RotateCw, Volume2, Volume1, VolumeX, Maximize, Minimize, LoaderCircle } from "lucide-solid";
 import { cx } from "../lib/format";
 import { clock } from "../lib/youtube";
 
 const IDLE_MS = 2500;
+const CC_KEY = "aa.subtitles"; // remembered across videos and visits
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 
@@ -124,6 +125,77 @@ export default function VideoStage(props) {
     setRate(r);
     setMenu(false);
   };
+  // ── Subtitles (YouTube's own captions, drawn by its player) ──
+  const [cc, setCc] = createSignal(typeof localStorage !== "undefined" && localStorage.getItem(CC_KEY) === "1");
+  const [ccNote, setCcNote] = createSignal(null);
+  let ccVideo = null; // video the captions were last switched on for
+  let ccTry;
+  let noteTimer;
+  const note = (text) => {
+    setCcNote(text);
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => setCcNote(null), 2500);
+  };
+  onCleanup(() => {
+    clearTimeout(ccTry);
+    clearTimeout(noteTimer);
+  });
+  const videoId = () => p()?.getVideoData?.()?.video_id || null;
+  // The captions module loads asynchronously, and its track list only fills
+  // in once the video has started, so look for a track a few times.
+  // The embedded player often reports an empty track list even when captions
+  // exist, so ask for English and check which track is actually active.
+  const showCaptions = (attempt = 0, announce = false) => {
+    const pl = p();
+    if (!pl?.loadModule || !cc()) return;
+    if (attempt === 0) pl.loadModule("captions");
+    if (pl.getOption?.("captions", "track")?.languageCode) {
+      ccVideo = videoId();
+      return;
+    }
+    const tracks = pl.getOption?.("captions", "tracklist") || [];
+    const pick =
+      tracks.find((t) => t.languageCode?.startsWith("en") && t.kind !== "asr") ||
+      tracks.find((t) => t.languageCode?.startsWith("en")) ||
+      tracks[0] || { languageCode: "en" };
+    pl.setOption?.("captions", "track", pick);
+    if (attempt < 8) ccTry = setTimeout(() => showCaptions(attempt + 1, announce), 500);
+    else if (announce || playing()) note("No subtitles for this video");
+  };
+  const hideCaptions = () => {
+    clearTimeout(ccTry);
+    const pl = p();
+    pl?.setOption?.("captions", "track", {});
+    pl?.unloadModule?.("captions");
+    ccVideo = null;
+  };
+  const toggleCc = () => {
+    const turnOn = !cc();
+    setCc(turnOn);
+    try {
+      localStorage.setItem(CC_KEY, turnOn ? "1" : "0");
+    } catch {
+      /* private browsing: just not remembered */
+    }
+    clearTimeout(ccTry);
+    if (turnOn) showCaptions(0, true);
+    else hideCaptions();
+    note(turnOn ? "Subtitles on" : "Subtitles off");
+  };
+  // Paused or before the first play, the frame goes back to 3× tall so
+  // YouTube's pause screen and title stay hidden.
+  const subtitleFrame = () => cc() && (playing() || state() === BUFFERING);
+
+  // Each new video (the next lesson) starts without captions: switch them back on.
+  createEffect(
+    on(state, (st) => {
+      if (cc() && st === PLAYING && videoId() !== ccVideo) {
+        clearTimeout(ccTry);
+        showCaptions(0);
+      }
+    }),
+  );
+
   const rates = () => {
     const list = p()?.getAvailablePlaybackRates?.();
     return list?.length > 1 ? list : RATES;
@@ -195,6 +267,7 @@ export default function VideoStage(props) {
       arrowup: () => setVol(volume() + 5),
       arrowdown: () => setVol(volume() - 5),
       m: toggleMute,
+      c: toggleCc,
       f: toggleFull,
       home: () => seek(0),
       end: () => seek(duration()),
@@ -256,10 +329,12 @@ export default function VideoStage(props) {
       // lift, which used to hide them before the tap reached the button.
       onPointerLeave={(e) => e.pointerType === "mouse" && playing() && setActive(false)}
     >
-      {/* The iframe: full width, 3× tall, centred; never takes the pointer. */}
+      {/* The iframe: full width, 3× tall, centred; never takes the pointer.
+          YouTube draws subtitles at the bottom edge of its frame, so while
+          they're on and the video plays, the frame is exactly the visible box. */}
       <div class="absolute inset-0 pointer-events-none">
         <div class="relative h-full mx-auto" style={{ "max-width": full() ? "calc(100dvh * 16 / 9)" : undefined }}>
-          <div class="absolute inset-x-0 top-[-100%] h-[300%]">
+          <div class={subtitleFrame() ? "absolute inset-0" : "absolute inset-x-0 top-[-100%] h-[300%]"}>
             <div ref={props.hostRef} />
           </div>
         </div>
@@ -378,6 +453,17 @@ export default function VideoStage(props) {
 
           <span class="flex-1" />
 
+          <button
+            class={cx("relative grid place-items-center h-9 px-2 rounded-lg hover:bg-white/15 transition", cc() ? "text-white" : "text-white/75")}
+            aria-label="Subtitles (C)"
+            aria-pressed={cc()}
+            title={cc() ? "Turn subtitles off (C)" : "Turn subtitles on (C)"}
+            onClick={toggleCc}
+          >
+            <span class={cx("px-1 rounded-[4px] text-[11px] font-bold leading-[16px] tracking-wide border-[1.5px]", cc() ? "border-white bg-white text-black" : "border-current")}>CC</span>
+            <span class={cx("absolute left-2 right-2 bottom-0.5 h-[2px] rounded-full bg-lime-400 transition-opacity", cc() ? "opacity-100" : "opacity-0")} />
+          </button>
+
           <div class="relative">
             <button
               class="h-9 px-2.5 rounded-lg text-[13px] font-semibold tabular hover:bg-white/15 transition"
@@ -411,6 +497,11 @@ export default function VideoStage(props) {
           </CtrlButton>
         </div>
       </div>
+
+      {/* "Subtitles on / off", "No subtitles for this video" */}
+      <Show when={ccNote()}>
+        <div class="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-black/75 text-white text-[13px] font-medium whitespace-nowrap pointer-events-none">{ccNote()}</div>
+      </Show>
 
       {/* Page overlays (errors, "up next"…) sit above everything. */}
       {props.children}

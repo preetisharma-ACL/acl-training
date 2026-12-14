@@ -8,3 +8,6 @@ dist
 server/storage/
 server/storage-test/
 coverage/
+
+# Internal deployment guide — kept local, not on GitHub
+docs/DEPLOYMENT.md
